@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Trusted role lookup
+    function getUserRole(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data.role;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && getUserRole(request.auth.uid) == 'admin';
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'accountNumber', 'balance', 'role', 'isBlocked', 'createdAt'])
+        && data.keys().size() == 8
+        && data.uid == request.auth.uid 
+        && data.email is string && data.email.size() <= 256
+        && data.fullName is string && data.fullName.size() <= 100
+        && data.accountNumber is string && data.accountNumber.size() <= 20
+        && data.balance is number && data.balance >= 0
+        && data.role in ['user', 'admin']
+        && data.isBlocked is bool
+        && data.createdAt == request.time;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['fromUid', 'toUid', 'amount', 'type', 'status', 'description', 'timestamp'])
+        && data.keys().size() == 7
+        && data.fromUid == request.auth.uid
+        && data.toUid is string && isValidId(data.toUid)
+        && data.amount is number && data.amount > 0
+        && data.amount <= 1000000 
+        && data.type in ['transfer', 'deposit', 'withdrawal']
+        && data.status in ['pending', 'success', 'failed']
+        && data.description is string && data.description.size() <= 200
+        && data.timestamp == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin(); 
+      
+      allow create: if isValidId(userId) && isOwner(userId) 
+        && isEmailVerified()
+        && isValidUser(incoming())
+        && incoming().role == 'user' 
+        && incoming().balance == 0 
+        && incoming().isBlocked == false;
+
+      allow update: if isValidId(userId) && (isOwner(userId) || isAdmin()) && (
+        // Action: Profile Update
+        (isOwner(userId) && !existing().isBlocked && incoming().diff(existing()).affectedKeys().hasOnly(['fullName']))
+        ||
+        // Action: Admin Operations
+        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['isBlocked', 'balance', 'role']))
+      ) && incoming().uid == existing().uid; 
+    }
+
+    match /transactions/{transactionId} {
+      allow list: if isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow get: if isValidId(transactionId) && isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid || isAdmin());
+
+      allow create: if isValidId(transactionId) && isEmailVerified()
+        && isValidTransaction(incoming())
+        && !get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked
+        && exists(/databases/$(database)/documents/users/$(incoming().toUid));
+
+      allow update, delete: if false;
+    }
+  }
+}
